@@ -1,0 +1,181 @@
+# backend/app/main.py
+import os
+import json
+import asyncio
+from datetime import datetime
+from typing import Optional
+import httpx
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from gtts import gTTS
+
+# load .env (if present)
+try:
+    from dotenv import load_dotenv, find_dotenv
+    load_dotenv(find_dotenv(), override=False)
+except Exception:
+    # dotenv optional — environment variables still work if already exported
+    pass
+
+# --- Paths & dirs ---
+ROOT = os.path.dirname(__file__)
+PROJECT_ROOT = os.path.abspath(os.path.join(ROOT, "..", ".."))
+LOG_DIR = os.path.join(PROJECT_ROOT, "backend", "logs")
+DATA_DIR = os.path.join(PROJECT_ROOT, "backend", "data")
+os.makedirs(LOG_DIR, exist_ok=True)
+os.makedirs(DATA_DIR, exist_ok=True)
+
+# --- Helpers ---
+def now_str():
+    return datetime.utcnow().isoformat() + "Z"
+
+async def write_log(stage, payload):
+    fn = os.path.join(LOG_DIR, f"log-{datetime.utcnow().date()}.jsonl")
+    line = json.dumps({"timestamp": now_str(), "stage": stage, "payload": payload}) + "\n"
+    try:
+        async with await asyncio.to_thread(open, fn, "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        try:
+            with open(fn, "a", encoding="utf-8") as f:
+                f.write(line)
+        except Exception:
+            pass
+
+def _tts_sync(text, path):
+    t = gTTS(text=text, lang="en")
+    t.save(path)
+    return os.path.exists(path)
+
+async def tts_save(text, filename):
+    path = os.path.join(DATA_DIR, filename)
+    try:
+        ok = await asyncio.to_thread(_tts_sync, text, path)
+        return path if ok else ""
+    except Exception as e:
+        await write_log("tts_error", {"error": str(e)})
+        return ""
+
+# --- OpenRouter config from env ---
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "openrouter/auto")
+OPENROUTER_BASE = os.environ.get("OPENROUTER_BASE", "https://openrouter.ai/api")
+OPENROUTER_CHAT_ENDPOINT = f"{OPENROUTER_BASE}/v1/chat/completions"
+
+# --- FastAPI app ---
+app = FastAPI()
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.mount("/data", StaticFiles(directory=DATA_DIR), name="data")
+
+@app.get("/")
+async def root():
+    return {"status":"ready","time":now_str()}
+
+# helper: call OpenRouter (non-streaming)
+async def call_openrouter(prompt: str) -> str:
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError("OPENROUTER_API_KEY not set in environment")
+
+    body = {
+        "model": OPENROUTER_MODEL,
+        "messages": [
+            {"role": "user", "content": prompt}
+        ],
+        # you can tune temperature / max_tokens here via env if you want
+    }
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        try:
+            resp = await client.post(OPENROUTER_CHAT_ENDPOINT, json=body, headers=headers)
+            # raise_for_status -> will raise on 4xx/5xx
+            resp.raise_for_status()
+            data = resp.json()
+        except httpx.HTTPStatusError as e:
+            # return a readable error for the client, and log full details
+            status = getattr(e.response, "status_code", None)
+            txt = ""
+            try:
+                txt = e.response.text
+            except Exception:
+                txt = str(e)
+            raise RuntimeError(f"OpenRouter HTTP {status}: {txt}")
+        except Exception as e:
+            raise RuntimeError(f"OpenRouter request failed: {str(e)}")
+
+    # Extract reply text from common shapes
+    reply_text = ""
+    if isinstance(data, dict) and "choices" in data and len(data["choices"]) > 0:
+        ch = data["choices"][0]
+        # prefer choices[].message.content
+        msg = ch.get("message")
+        if isinstance(msg, dict):
+            reply_text = msg.get("content") or msg.get("text") or ""
+        else:
+            reply_text = ch.get("text") or ""
+    if not reply_text:
+        # fallback to common fields
+        if isinstance(data, dict):
+            reply_text = data.get("output") or data.get("response") or ""
+    if not isinstance(reply_text, str):
+        reply_text = str(reply_text)
+    return reply_text
+
+@app.websocket("/ws")
+async def ws_handler(ws: WebSocket):
+    await ws.accept()
+    await write_log("ws_open", {"client": str(ws.client)})
+    try:
+        while True:
+            msg = await ws.receive_json()
+            text = msg.get("text", "")
+            if not isinstance(text, str) or text.strip() == "":
+                await write_log("ignored_empty", {"raw": msg})
+                continue
+            text = text.strip()
+            await write_log("user_text", {"text": text})
+
+            # call OpenRouter to produce reply_text
+            try:
+                reply_text = await call_openrouter(text)
+            except Exception as e:
+                await write_log("openrouter_error", {"error": str(e)})
+                reply_text = f"(generation error: {str(e)})"
+
+            if not reply_text:
+                reply_text = "(no reply from model)"
+
+            # send partial chunks (same behaviour as before)
+            chunks = []
+            n = max(1, len(reply_text)//6)
+            for i in range(0, len(reply_text), n):
+                chunks.append(reply_text[i:i+n])
+            for chunk in chunks:
+                await asyncio.sleep(0.06)
+                try:
+                    await ws.send_json({"type":"partial","text":chunk})
+                except Exception:
+                    pass
+
+            # produce TTS and send final
+            try:
+                ts = int(datetime.utcnow().timestamp()*1000)
+                fname = f"ai-audio-{ts}.mp3"
+                path = await tts_save(reply_text, fname)
+                url = f"/data/{fname}" if path else ""
+                await ws.send_json({"type":"final","text":reply_text,"audio_url":url})
+                await write_log("gpt_full", {"reply": reply_text})
+                await write_log("tts_done", {"url": url})
+            except Exception as e:
+                await write_log("send_error", {"error": str(e)})
+    except WebSocketDisconnect:
+        await write_log("ws_close", {"client": str(ws.client)})
+    except Exception as e:
+        await write_log("ws_error", {"error": str(e)})
+    finally:
+        await write_log("ws_end", {"client": str(ws.client)})

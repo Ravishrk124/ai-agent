@@ -1,0 +1,267 @@
+# backend/app/main.py
+import os
+import json
+import asyncio
+from datetime import datetime
+from typing import Optional
+import httpx
+import tempfile
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, File, UploadFile, Form
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from gtts import gTTS
+
+# ---------- Paths & dirs ----------
+ROOT = os.path.dirname(__file__)
+PROJECT_ROOT = os.path.abspath(os.path.join(ROOT, "..", ".."))
+LOG_DIR = os.path.join(PROJECT_ROOT, "backend", "logs")
+DATA_DIR = os.path.join(PROJECT_ROOT, "backend", "data")
+os.makedirs(LOG_DIR, exist_ok=True)
+os.makedirs(DATA_DIR, exist_ok=True)
+
+def now_str():
+    return datetime.utcnow().isoformat() + "Z"
+
+async def write_log(stage, payload):
+    fn = os.path.join(LOG_DIR, f"log-{datetime.utcnow().date()}.jsonl")
+    line = json.dumps({"timestamp": now_str(), "stage": stage, "payload": payload}, default=str) + "\n"
+    try:
+        await asyncio.to_thread(lambda: open(fn, "a", encoding="utf-8").write(line))
+    except Exception:
+        try:
+            with open(fn, "a", encoding="utf-8") as f:
+                f.write(line)
+        except Exception:
+            pass
+
+def _tts_sync(text, path):
+    t = gTTS(text=text, lang="en")
+    t.save(path)
+    return os.path.exists(path)
+
+async def tts_save(text, filename):
+    path = os.path.join(DATA_DIR, filename)
+    try:
+        ok = await asyncio.to_thread(_tts_sync, text, path)
+        return path if ok else ""
+    except Exception as e:
+        await write_log("tts_error", {"error": str(e)})
+        return ""
+
+# ---------- OpenRouter config ----------
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "mistralai/mistral-small")
+OPENROUTER_BASE = os.environ.get("OPENROUTER_BASE", "https://openrouter.ai/api")
+OPENROUTER_CHAT_ENDPOINT = f"{OPENROUTER_BASE}/v1/chat/completions"
+
+# Optional OpenAI key (not used if you choose local transcription)
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
+
+# ---------- FastAPI ----------
+app = FastAPI()
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.mount("/data", StaticFiles(directory=DATA_DIR), name="data")
+
+@app.get("/")
+async def root():
+    return {"status":"ready","time": now_str()}
+
+# ---------- Helpers: OpenRouter call ----------
+async def call_openrouter(prompt: str) -> str:
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError("OPENROUTER_API_KEY not set in environment")
+
+    body = {
+        "model": OPENROUTER_MODEL,
+        "messages": [
+            {"role": "user", "content": prompt}
+        ],
+    }
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        resp = await client.post(OPENROUTER_CHAT_ENDPOINT, json=body, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+
+    reply_text = ""
+    if "choices" in data and len(data["choices"]) > 0:
+        ch = data["choices"][0]
+        msg = ch.get("message")
+        if isinstance(msg, dict):
+            reply_text = msg.get("content") or msg.get("text") or ""
+        else:
+            reply_text = ch.get("text") or ""
+    if not reply_text:
+        reply_text = data.get("output") or data.get("response") or ""
+    if not isinstance(reply_text, str):
+        reply_text = str(reply_text)
+    return reply_text
+
+# ---------- Helpers: local transcription using faster-whisper ----------
+# This avoids OpenAI entirely and runs transcription locally.
+# Requires `pip install faster-whisper` and ffmpeg installed on the system.
+TRANSCRIBE_MODEL = os.environ.get("TRANSCRIBE_MODEL", "small")  # change to tiny/en/small/medium/large as you like
+_TRANSCRIBE_MODEL_OBJ = None
+
+def _init_transcribe_model():
+    global _TRANSCRIBE_MODEL_OBJ
+    if _TRANSCRIBE_MODEL_OBJ is not None:
+        return
+    try:
+        # import lazily so server starts even if faster-whisper not installed
+        from faster_whisper import WhisperModel
+        device = "cpu"
+        # If you have CUDA GPU and want to use it: set environment CUDA_VISIBLE_DEVICES and device="cuda"
+        _TRANSCRIBE_MODEL_OBJ = WhisperModel(TRANSCRIBE_MODEL, device=device, compute_type="int8_float16")
+    except Exception as e:
+        _TRANSCRIBE_MODEL_OBJ = None
+        # log but do not crash
+        print("Warning: faster-whisper not available:", e)
+
+async def transcribe_with_faster_whisper(file_path: str) -> str:
+    """
+    Transcribe local audio file using faster-whisper. Returns text.
+    """
+    _init_transcribe_model()
+    if not _TRANSCRIBE_MODEL_OBJ:
+        raise RuntimeError("Local transcription model not available (install faster-whisper).")
+    model = _TRANSCRIBE_MODEL_OBJ
+
+    # run transcription in background thread (blocking)
+    def _do():
+        segments, info = model.transcribe(file_path, beam_size=5)
+        texts = []
+        for segment in segments:
+            texts.append(segment.text)
+        return " ".join(texts)
+    text = await asyncio.to_thread(_do)
+    return text
+
+# ---------- Optional: OpenAI Whisper transcription (kept but not required) ----------
+async def transcribe_with_openai_whisper(file_path: str) -> str:
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY not set in environment")
+    url = "https://api.openai.com/v1/audio/transcriptions"
+    headers = {"Authorization": f"Bearer {OPENAI_API_KEY}"}
+    with open(file_path, "rb") as f:
+        files = {
+            "file": ("upload", f, "application/octet-stream"),
+            "model": (None, "whisper-1"),
+        }
+        def do_request():
+            with httpx.Client(timeout=120.0) as sync_client:
+                r = sync_client.post(url, headers=headers, files=files)
+                r.raise_for_status()
+                return r.json()
+        data = await asyncio.to_thread(do_request)
+    return data.get("text", "")
+
+# ---------- HTTP endpoint: upload audio file (from frontend mic) ----------
+@app.post("/upload_audio")
+async def upload_audio(file: UploadFile = File(...), user_id: Optional[str] = Form(None)):
+    ts = int(datetime.utcnow().timestamp() * 1000)
+    safe_name = f"user-audio-{ts}-{file.filename or 'upload'}.wav"
+    path = os.path.join(DATA_DIR, safe_name)
+
+    # write uploaded file in background thread
+    try:
+        contents = await file.read()
+        def _write():
+            with open(path, "wb") as _f:
+                _f.write(contents)
+        await asyncio.to_thread(_write)
+    except Exception as e:
+        await write_log("upload_error", {"error": str(e), "filename": file.filename})
+        return {"ok": False, "error": str(e)}
+
+    await write_log("audio_received", {"filename": safe_name, "user_id": user_id})
+
+    transcription = ""
+    # prefer local faster-whisper if available
+    try:
+        _init_transcribe_model()
+        if _TRANSCRIBE_MODEL_OBJ:
+            await write_log("transcribe_started_local", {"filename": safe_name, "model": TRANSCRIBE_MODEL})
+            transcription = await transcribe_with_faster_whisper(path)
+            await write_log("transcribe_done_local", {"filename": safe_name, "preview": transcription[:200]})
+        elif OPENAI_API_KEY:
+            await write_log("transcribe_started_openai", {"filename": safe_name})
+            transcription = await transcribe_with_openai_whisper(path)
+            await write_log("transcribe_done_openai", {"filename": safe_name, "preview": transcription[:200]})
+        else:
+            transcription = "(transcription unavailable: server-side Whisper not enabled)"
+    except Exception as e:
+        transcription = f"(transcription error: {str(e)})"
+        await write_log("transcribe_error", {"filename": safe_name, "error": str(e)})
+
+    return {
+        "ok": True,
+        "filename": safe_name,
+        "url": f"/data/{safe_name}",
+        "transcription": transcription
+    }
+
+# ---------- WebSocket: text interaction (keeps streaming partial chunks + TTS) ----------
+@app.websocket("/ws")
+async def ws_handler(ws: WebSocket):
+    await ws.accept()
+    await write_log("ws_open", {"client": str(ws.client)})
+    try:
+        while True:
+            msg = await ws.receive_json()
+            text = msg.get("text", "")
+            if not isinstance(text, str) or text.strip() == "":
+                await write_log("ignored_empty", {"raw": msg})
+                continue
+            text = text.strip()
+            await write_log("user_text", {"text": text})
+
+            # call OpenRouter
+            try:
+                await write_log("model_call_started", {"model": OPENROUTER_MODEL})
+                reply_text = await call_openrouter(text)
+                await write_log("model_call_done", {"reply_preview": (reply_text or "")[:200]})
+            except Exception as e:
+                await write_log("openrouter_error", {"error": str(e)})
+                reply_text = f"(generation error: {str(e)})"
+
+            if not reply_text:
+                reply_text = "(no reply from model)"
+
+            # streaming-like partials
+            chunks = []
+            n = max(1, len(reply_text) // 8)
+            for i in range(0, len(reply_text), n):
+                chunks.append(reply_text[i:i+n])
+            for chunk in chunks:
+                await asyncio.sleep(0.04)
+                try:
+                    await ws.send_json({"type": "partial", "text": chunk})
+                except Exception:
+                    pass
+
+            # generate TTS
+            try:
+                ts2 = int(datetime.utcnow().timestamp() * 1000)
+                fname = f"ai-audio-{ts2}.mp3"
+                path_tts = await tts_save(reply_text, fname)
+                url = f"/data/{fname}" if path_tts else ""
+                await ws.send_json({"type": "final", "text": reply_text, "audio_url": url, "model": OPENROUTER_MODEL})
+                await write_log("tts_done", {"url": url, "filename": fname})
+            except Exception as e:
+                await write_log("send_error", {"error": str(e)})
+                try:
+                    await ws.send_json({"type": "final", "text": reply_text, "audio_url": "", "model": OPENROUTER_MODEL})
+                except Exception:
+                    pass
+
+    except WebSocketDisconnect:
+        await write_log("ws_close", {"client": str(ws.client)})
+    except Exception as e:
+        await write_log("ws_error", {"error": str(e)})
+    finally:
+        await write_log("ws_end", {"client": str(ws.client)})
